@@ -1,0 +1,20 @@
+[Unit]
+Description=SimpleMaaS Backend
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/maas/maas.env
+WorkingDirectory=/opt/maas
+ExecStart=/opt/maas/maas-server -config /opt/maas/config/config.yaml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# 安全加固（可选）
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
