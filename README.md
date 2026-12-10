@@ -1,0 +1,70 @@
+# SimpleMaaS
+
+自托管的 MaaS（Model as a Service）平台：对外提供 **OpenAI 兼容的统一 API**，对内聚合主流第三方大模型，内置计费、配额、限流与用量统计。
+
+## 特性
+
+- **统一接口**：`/v1/chat/completions`、`/v1/embeddings`、`/v1/models`，支持 SSE 流式输出与 Function Calling 透传
+- **多模型聚合**：OpenAI、Azure OpenAI、Anthropic Claude、Google Gemini、通义千问、DeepSeek、Kimi、豆包、文心一言、智谱 GLM、Groq、Mistral 及任意 OpenAI 兼容服务
+- **格式转换**：Claude / Gemini ↔ OpenAI 请求与响应双向转换（含流式）
+- **路由与容错**：按模型加权轮询选择渠道，失败自动切换（最多 3 次重试）
+- **计费配额**：按 Token 精确计费（输入/输出分别计价），Key 总额度、日限额、用户配额三道闸
+- **限流**：基于 Redis 的 QPM / TPM / 并发数控制
+- **统计看板**：今日汇总、用量趋势、模型/渠道分布、调用日志多维检索
+- **一键部署**：Docker Compose（PostgreSQL + Redis + 后端 + Nginx 前端）
+
+## 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 后端 | Go 1.22 · Gin · GORM · PostgreSQL 16 · Redis 7 |
+| 前端 | Vue 3 · TypeScript · Vite · Element Plus · ECharts |
+| 部署 | Docker Compose · Nginx |
+
+## 快速开始
+
+```bash
+git clone https://github.com/haoliying/SimpleMaaS.git
+cd SimpleMaaS/deploy
+cp .env.example .env
+vim .env                 # 修改 POSTGRES_PASSWORD、REDIS_PASSWORD、JWT_SECRET
+./deploy.sh install
+```
+
+启动后访问 `http://<服务器IP>`，默认管理员 `admin / maas123456`（请立即修改）。
+
+## 使用 API
+
+1. 管理后台 → 渠道管理 → 新建渠道（填上游 API Key、Base URL）并为渠道添加模型和价格
+2. 密钥管理 → 创建 API Key（保存一次性的 `maas-xxxx` 密钥）
+3. 像调用 OpenAI 一样调用：
+
+```bash
+curl http://localhost/v1/chat/completions \
+  -H "Authorization: Bearer maas-xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-chat",
+    "messages": [{"role": "user", "content": "你好"}],
+    "stream": true
+  }'
+```
+
+## 目录结构
+
+```
+backend/   Go 服务（cmd/server 入口，internal 分层：config/model/repository/service/handler/middleware）
+frontend/  Vue 3 管理后台
+deploy/    Dockerfile、docker-compose.yml、nginx.conf、deploy.sh
+```
+
+## 开发
+
+```bash
+cd backend && go run ./cmd/server -config ./internal/config/config.yaml
+cd frontend && npm install && npm run dev
+```
+
+## 许可
+
+MIT

@@ -1,0 +1,31 @@
+# MaaS Platform Configuration
+# 可通过环境变量覆盖：MAAS_SERVER_PORT, MAAS_DATABASE_HOST 等
+
+server:
+  port: 8080
+  mode: debug           # debug | release
+  read_timeout: 60      # seconds
+  write_timeout: 120    # seconds (SSE 流式场景建议较大)
+
+database:
+  host: localhost
+  port: 5432
+  user: maas
+  password: maas_password
+  dbname: maas_platform
+  sslmode: disable
+
+redis:
+  host: localhost
+  port: 6379
+  password: ""
+  db: 0
+
+jwt:
+  secret: "change-me-in-production-please"
+  expire_hour: 72
+  issuer: "maas-platform"
+
+log:
+  level: debug          # debug | info | warn | error
+  filename: ""          # 留空则输出到 stdout
