@@ -1,6 +1,9 @@
 #!/bin/bash
 # ============================================================
 # MaaS Platform 一键部署脚本
+# 支持两种模式（由 .env 中 USE_EXTERNAL_DB 决定）：
+#   false - 内置 PostgreSQL + Redis 容器（默认）
+#   true  - 复用已有 PostgreSQL / Redis，仅启动 backend + frontend
 # ============================================================
 
 set -e
@@ -16,6 +19,18 @@ NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+
+# 读取 .env（如果存在）
+[ -f .env ] && { set -a; source .env 2>/dev/null; set +a; }
+
+# 根据模式选择 compose 文件
+if [ "${USE_EXTERNAL_DB:-false}" = "true" ]; then
+    COMPOSE_FILE=docker-compose.external.yml
+else
+    COMPOSE_FILE=docker-compose.yml
+fi
+
+dc() { docker compose -f "$COMPOSE_FILE" "$@"; }
 
 check_docker() {
     if ! command -v docker &> /dev/null; then
@@ -33,19 +48,19 @@ init_env() {
         warn "  vim .env"
         exit 0
     fi
-    source .env 2>/dev/null || true
+    info "部署模式: $([ "${USE_EXTERNAL_DB:-false}" = "true" ] && echo '外部 PostgreSQL/Redis' || echo '内置数据库容器') ($COMPOSE_FILE)"
 }
 
 do_deploy() {
     info "开始构建并部署 MaaS Platform..."
-    docker compose build --no-cache
-    docker compose up -d
+    dc build --no-cache
+    dc up -d
     info "部署完成!"
     echo ""
     echo "==============================================="
-    echo "  前端管理界面:  http://localhost/${FRONTEND_PORT:-80}"
+    echo "  前端管理界面:  http://localhost:${FRONTEND_PORT:-80}"
     echo "  后端 API:      http://localhost:${BACKEND_PORT:-8080}"
-    echo "  默认管理员:    admin / ${DEFAULT_ADMIN_PASS:-maas123456}"
+    echo "  默认管理员:    ${DEFAULT_ADMIN_USER:-admin} / ${DEFAULT_ADMIN_PASS:-maas123456}"
     echo "==============================================="
 }
 
@@ -56,36 +71,44 @@ case "${1:-install}" in
         do_deploy
         ;;
     start)
-        docker compose up -d
+        dc up -d
         info "已启动"
         ;;
     stop)
-        docker compose down
+        dc down
         info "已停止"
         ;;
     restart)
-        docker compose down
-        docker compose up -d
+        dc down
+        dc up -d
         info "已重启"
         ;;
     upgrade)
         info "升级中..."
-        git pull
-        docker compose build --no-cache
-        docker compose up -d
+        git pull 2>/dev/null || warn "非 git 目录，跳过代码更新"
+        dc build --no-cache
+        dc up -d
         info "升级完成"
         ;;
     logs)
-        docker compose logs -f --tail=100
+        dc logs -f --tail=100
         ;;
     backup)
         info "备份数据库..."
         mkdir -p backups
-        docker compose exec postgres pg_dump -U "${POSTGRES_USER:-maas}" "${POSTGRES_DB:-maas_platform}" | gzip > backups/backup_$(date +%Y%m%d_%H%M%S).sql.gz
+        if [ "${USE_EXTERNAL_DB:-false}" = "true" ]; then
+            command -v pg_dump &> /dev/null || error "外部模式下需要宿主机安装 pg_dump (postgresql-client)"
+            PGPASSWORD="${EXTERNAL_PG_PASSWORD}" pg_dump \
+                -h "${EXTERNAL_PG_HOST:-127.0.0.1}" -p "${EXTERNAL_PG_PORT:-5432}" \
+                -U "${EXTERNAL_PG_USER:-maas}" "${EXTERNAL_PG_DB:-maas_platform}" \
+                | gzip > "backups/backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+        else
+            dc exec postgres pg_dump -U "${POSTGRES_USER:-maas}" "${POSTGRES_DB:-maas_platform}" | gzip > "backups/backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+        fi
         info "备份完成"
         ;;
     status)
-        docker compose ps
+        dc ps
         ;;
     *)
         echo "用法: $0 {install|start|stop|restart|upgrade|logs|backup|status}"

@@ -33,6 +33,25 @@ vim .env                 # 修改 POSTGRES_PASSWORD、REDIS_PASSWORD、JWT_SECRE
 
 启动后访问 `http://<服务器IP>`，默认管理员 `admin / maas123456`（请立即修改）。
 
+### 复用已有的 PostgreSQL / Redis（可选）
+
+如果服务器上已有这两个组件，可以只启动后端 + 前端两个容器：
+
+1. 在已有 PostgreSQL 中准备数据库：
+   ```sql
+   CREATE USER maas WITH PASSWORD '你的密码';
+   CREATE DATABASE maas_platform OWNER maas;
+   ```
+2. 编辑 `deploy/.env`：
+   ```bash
+   USE_EXTERNAL_DB=true
+   EXTERNAL_PG_HOST=host.docker.internal   # 同机部署用这个；远程实例填实际地址
+   EXTERNAL_PG_PASSWORD=你的密码
+   EXTERNAL_REDIS_HOST=host.docker.internal
+   EXTERNAL_REDIS_PASSWORD=                # 无密码留空
+   ```
+3. 同样执行 `./deploy.sh install`（脚本自动切换到 `docker-compose.external.yml`，不再启动数据库容器）
+
 ## 使用 API
 
 1. 管理后台 → 渠道管理 → 新建渠道（填上游 API Key、Base URL）并为渠道添加模型和价格
