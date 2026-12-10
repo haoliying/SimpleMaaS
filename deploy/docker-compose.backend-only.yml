@@ -1,0 +1,59 @@
+# ============================================================
+# SimpleMaaS - 仅后端模式（复用外部 PostgreSQL / Redis / Nginx）
+# ============================================================
+# 适用场景：服务器已有 PostgreSQL、Redis，且已有 Docker 部署的 Nginx。
+# 本配置只启动 maas-backend 一个容器。
+#
+# 前端静态文件需自行构建后交给已有 Nginx 托管：
+#   cd frontend && npm install && npm run build   # 产物在 frontend/dist
+# Nginx 配置参考 deploy/nginx-external.conf.example
+#
+# 使用方法：.env 中设置 USE_EXTERNAL_DB=true 且 USE_EXTERNAL_NGINX=true，
+#           然后执行 ./deploy.sh install
+# ============================================================
+
+services:
+  backend:
+    build:
+      context: ../backend
+      dockerfile: ../deploy/Dockerfile.backend
+    container_name: maas-backend
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # --- 外部 PostgreSQL ---
+      MAAS_DATABASE_HOST: ${EXTERNAL_PG_HOST:-host.docker.internal}
+      MAAS_DATABASE_PORT: ${EXTERNAL_PG_PORT:-5432}
+      MAAS_DATABASE_USER: ${EXTERNAL_PG_USER:-maas}
+      MAAS_DATABASE_PASSWORD: ${EXTERNAL_PG_PASSWORD:?请在 .env 中设置 EXTERNAL_PG_PASSWORD}
+      MAAS_DATABASE_DBNAME: ${EXTERNAL_PG_DB:-maas_platform}
+      MAAS_DATABASE_SSLMODE: ${EXTERNAL_PG_SSLMODE:-disable}
+
+      # --- 外部 Redis ---
+      MAAS_REDIS_HOST: ${EXTERNAL_REDIS_HOST:-host.docker.internal}
+      MAAS_REDIS_PORT: ${EXTERNAL_REDIS_PORT:-6379}
+      MAAS_REDIS_PASSWORD: ${EXTERNAL_REDIS_PASSWORD:-}
+      MAAS_REDIS_DB: ${EXTERNAL_REDIS_DB:-0}
+
+      # --- JWT ---
+      MAAS_JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+      MAAS_JWT_EXPIRE_HOUR: "72"
+      MAAS_JWT_ISSUER: maas-platform
+
+      # --- 服务器 ---
+      MAAS_SERVER_PORT: "8080"
+      MAAS_SERVER_MODE: release
+      MAAS_LOG_LEVEL: info
+
+      # --- 默认管理员 ---
+      DEFAULT_ADMIN_USER: ${DEFAULT_ADMIN_USER:-admin}
+      DEFAULT_ADMIN_PASS: ${DEFAULT_ADMIN_PASS:-maas123456}
+
+      TZ: Asia/Shanghai
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+
+networks:
+  default:
+    name: maas-network

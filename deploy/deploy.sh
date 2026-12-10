@@ -24,7 +24,9 @@ error() { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 [ -f .env ] && { set -a; source .env 2>/dev/null; set +a; }
 
 # 根据模式选择 compose 文件
-if [ "${USE_EXTERNAL_DB:-false}" = "true" ]; then
+if [ "${USE_EXTERNAL_NGINX:-false}" = "true" ]; then
+    COMPOSE_FILE=docker-compose.backend-only.yml
+elif [ "${USE_EXTERNAL_DB:-false}" = "true" ]; then
     COMPOSE_FILE=docker-compose.external.yml
 else
     COMPOSE_FILE=docker-compose.yml
@@ -48,7 +50,7 @@ init_env() {
         warn "  vim .env"
         exit 0
     fi
-    info "部署模式: $([ "${USE_EXTERNAL_DB:-false}" = "true" ] && echo '外部 PostgreSQL/Redis' || echo '内置数据库容器') ($COMPOSE_FILE)"
+    info "部署模式: $COMPOSE_FILE"
 }
 
 do_deploy() {
@@ -58,9 +60,17 @@ do_deploy() {
     info "部署完成!"
     echo ""
     echo "==============================================="
-    echo "  前端管理界面:  http://localhost:${FRONTEND_PORT:-80}"
-    echo "  后端 API:      http://localhost:${BACKEND_PORT:-8080}"
-    echo "  默认管理员:    ${DEFAULT_ADMIN_USER:-admin} / ${DEFAULT_ADMIN_PASS:-maas123456}"
+    if [ "${USE_EXTERNAL_NGINX:-false}" = "true" ]; then
+        echo "  仅后端模式已启动 maas-backend (端口 ${BACKEND_PORT:-8080})"
+        echo "  前端请自行构建并交给已有 Nginx："
+        echo "    cd ../frontend && npm install && npm run build"
+        echo "  Nginx 配置参考: deploy/nginx-external.conf.example"
+        echo "  后端健康检查:  curl http://localhost:${BACKEND_PORT:-8080}/health"
+    else
+        echo "  前端管理界面:  http://localhost:${FRONTEND_PORT:-80}"
+        echo "  后端 API:      http://localhost:${BACKEND_PORT:-8080}"
+        echo "  默认管理员:    ${DEFAULT_ADMIN_USER:-admin} / ${DEFAULT_ADMIN_PASS:-maas123456}"
+    fi
     echo "==============================================="
 }
 

@@ -1,0 +1,67 @@
+# ============================================================
+# SimpleMaaS - 已有 Nginx（Docker 容器）的配置示例
+# ============================================================
+# 使用方法：
+#   1) 构建前端静态文件：
+#        cd frontend && npm install && npm run build
+#      把 frontend/dist 整个目录挂载/拷贝到 Nginx 容器的 /usr/share/nginx/html/maas
+#   2) 让已有 Nginx 容器与 maas-backend 加入同一网络：
+#        docker network connect maas-network <你的nginx容器名>
+#   3) 把下面 server 块放入你的 Nginx 配置（如 conf.d/maas.conf），reload：
+#        docker exec <你的nginx容器名> nginx -s reload
+# ============================================================
+
+server {
+    listen 80;
+    server_name _;   # 有域名则改成你的域名
+
+    # ---- 前端静态文件（SPA）----
+    root /usr/share/nginx/html/maas;
+    index index.html;
+
+    gzip on;
+    gzip_types text/plain application/javascript application/json text/css application/xml;
+    gzip_min_length 1024;
+
+    # ---- 对外 API（OpenAI 兼容，含 SSE 流式）----
+    location /v1/ {
+        proxy_pass http://maas-backend:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # SSE 必需：关闭缓冲
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection '';
+    }
+
+    # ---- 管理后台 API ----
+    location /admin/api/ {
+        proxy_pass http://maas-backend:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 60s;
+    }
+
+    # ---- 健康检查 ----
+    location = /health {
+        proxy_pass http://maas-backend:8080;
+    }
+
+    # ---- SPA 路由兜底 ----
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+
+# 说明：
+# - 如果不想动 Nginx 网络，也可以把 proxy_pass 改为宿主机地址：
+#     proxy_pass http://host.docker.internal:8080;
+#   并在 Nginx 容器中添加 host.docker.internal 的 host-gateway 映射
+#   （docker run 时加 --add-host=host.docker.internal:host-gateway）。

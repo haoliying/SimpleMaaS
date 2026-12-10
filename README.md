@@ -52,6 +52,18 @@ vim .env                 # 修改 POSTGRES_PASSWORD、REDIS_PASSWORD、JWT_SECRE
    ```
 3. 同样执行 `./deploy.sh install`（脚本自动切换到 `docker-compose.external.yml`，不再启动数据库容器）
 
+### 复用已有的 Nginx（仅后端模式，可选）
+
+如果 Nginx 也已存在（Docker 容器），可以只启动 `maas-backend` 一个容器：
+
+1. `.env` 中同时设置 `USE_EXTERNAL_DB=true` 和 `USE_EXTERNAL_NGINX=true`
+2. `./deploy.sh install`（使用 `docker-compose.backend-only.yml`）
+3. 构建前端静态文件：`cd frontend && npm install && npm run build`，把 `dist` 交给你的 Nginx 托管
+4. Nginx 配置参考 `deploy/nginx-external.conf.example`，并把 Nginx 容器接入同一网络：
+   ```bash
+   docker network connect maas-network <你的nginx容器名>
+   ```
+
 ## 使用 API
 
 1. 管理后台 → 渠道管理 → 新建渠道（填上游 API Key、Base URL）并为渠道添加模型和价格
