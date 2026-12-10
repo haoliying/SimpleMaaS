@@ -53,7 +53,7 @@
           </el-select>
         </el-form-item>
         <el-form-item label="API Key">
-          <el-input v-model="form.api_key" type="password" show-password placeholder="sk-..." />
+          <el-input v-model="form.api_key" type="password" show-password placeholder="sk-...（编辑时留空/保持掩码则不修改）" />
         </el-form-item>
         <el-form-item label="Base URL">
           <el-input v-model="form.base_url" placeholder="留空使用默认值" />

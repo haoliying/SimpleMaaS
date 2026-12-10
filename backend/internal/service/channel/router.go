@@ -66,16 +66,10 @@ func (r *Router) PickChannel(modelName string, excludeIDs ...uint) (*model.Chann
 		return &available[0], nil
 	}
 
-	// 加权轮询
+	// 加权轮询：按权重展开候选列表后顺序取
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := modelName
-	if r.roundRobin[key] >= len(available) {
-		r.roundRobin[key] = 0
-	}
-
-	// 先按权重构造候选列表
 	weightedList := make([]*model.Channel, 0)
 	for i := range available {
 		w := available[i].Weight
@@ -86,15 +80,14 @@ func (r *Router) PickChannel(modelName string, excludeIDs ...uint) (*model.Chann
 			weightedList = append(weightedList, &available[i])
 		}
 	}
-
 	if len(weightedList) == 0 {
-		// 随机选一个
 		return &available[rand.Intn(len(available))], nil
 	}
 
-	pick := weightedList[r.roundRobin[key]%len(weightedList)]
-	r.roundRobin[key]++
-	return pick, nil
+	key := modelName
+	idx := r.roundRobin[key] % len(weightedList)
+	r.roundRobin[key] = (r.roundRobin[key] + 1) % len(weightedList)
+	return weightedList[idx], nil
 }
 
 func containsID(id uint, list []uint) bool {

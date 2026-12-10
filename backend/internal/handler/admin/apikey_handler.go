@@ -49,10 +49,10 @@ func (h *ApiKeyHandler) List(c *gin.Context) {
 	}
 
 	response.OK(c, gin.H{
-		"items":      keys,
-		"total":      total,
-		"page":       page,
-		"page_size":  pageSize,
+		"items":     keys,
+		"total":     total,
+		"page":      page,
+		"page_size": pageSize,
 	})
 }
 
@@ -91,6 +91,8 @@ func (h *ApiKeyHandler) Create(c *gin.Context) {
 		Status:       1,
 		TotalQuota:   req.TotalQuota,
 		DailyLimit:   req.DailyLimit,
+		QPM:          req.QPM,
+		TPM:          req.TPM,
 		ModelsFilter: req.ModelsFilter,
 		IPWhitelist:  req.IPWhitelist,
 		ExpiredAt:    expiredAt,
@@ -103,22 +105,24 @@ func (h *ApiKeyHandler) Create(c *gin.Context) {
 
 	// 返回完整 Key（只在创建时显示一次）
 	response.OK(c, gin.H{
-		"id":        key.ID,
-		"key":       rawKey, // 唯一一次展示
+		"id":         key.ID,
+		"key":        rawKey, // 唯一一次展示
 		"key_prefix": key.KeyPrefix,
-		"message":   "请立即保存此 Key，关闭后将无法再次查看",
+		"message":    "请立即保存此 Key，关闭后将无法再次查看",
 	})
 }
 
 type CreateKeyRequest struct {
-	Name         string  `json:"name"`
-	UserID       uint    `json:"user_id"`
-	TotalQuota   float64 `json:"total_quota"`
-	DailyLimit   float64 `json:"daily_limit"`
-	ExpiredDays  int     `json:"expired_days"`
+	Name         string     `json:"name"`
+	UserID       uint       `json:"user_id"`
+	TotalQuota   float64    `json:"total_quota"`
+	DailyLimit   float64    `json:"daily_limit"`
+	QPM          int        `json:"qpm"`
+	TPM          int        `json:"tpm"`
+	ExpiredDays  int        `json:"expired_days"`
 	ExpiredAt    *time.Time `json:"expired_at"`
-	ModelsFilter string  `json:"models_filter"`
-	IPWhitelist  string  `json:"ip_whitelist"`
+	ModelsFilter string     `json:"models_filter"`
+	IPWhitelist  string     `json:"ip_whitelist"`
 }
 
 // Update 更新
@@ -148,6 +152,12 @@ func (h *ApiKeyHandler) Update(c *gin.Context) {
 	if update.DailyLimit != 0 {
 		key.DailyLimit = update.DailyLimit
 	}
+	if update.QPM != nil {
+		key.QPM = *update.QPM
+	}
+	if update.TPM != nil {
+		key.TPM = *update.TPM
+	}
 	key.ModelsFilter = update.ModelsFilter
 	key.IPWhitelist = update.IPWhitelist
 	if update.ExpiredAt != nil {
@@ -166,6 +176,8 @@ type UpdateKeyRequest struct {
 	Status       int        `json:"status"`
 	TotalQuota   float64    `json:"total_quota"`
 	DailyLimit   float64    `json:"daily_limit"`
+	QPM          *int       `json:"qpm"`
+	TPM          *int       `json:"tpm"`
 	ModelsFilter string     `json:"models_filter"`
 	IPWhitelist  string     `json:"ip_whitelist"`
 	ExpiredAt    *time.Time `json:"expired_at"`

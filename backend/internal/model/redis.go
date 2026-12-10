@@ -33,18 +33,18 @@ func InitRedis(cfg *config.RedisConfig) (*redis.Client, error) {
 // RedisKey 统一管理 Redis Key 命名
 const (
 	// ApiKey 前缀
-	KeyApiKey       = "maas:apikey:valid:"     // api_key → ApiKey JSON hash
-	KeyApiKeyPrefix = "maas:apikey:prefix:"    // key_prefix → full key hash
+	KeyApiKey       = "maas:apikey:valid:"  // api_key → ApiKey JSON hash
+	KeyApiKeyPrefix = "maas:apikey:prefix:" // key_prefix → full key hash
 
 	// 限流前缀
-	KeyRatelimitQPM = "maas:ratelimit:qpm:"    // per key qpm
-	KeyRatelimitTPM = "maas:ratelimit:tpm:"    // per key tpm
+	KeyRatelimitQPM         = "maas:ratelimit:qpm:"         // per key qpm
+	KeyRatelimitTPM         = "maas:ratelimit:tpm:"         // per key tpm
 	KeyRatelimitConcurrency = "maas:ratelimit:concurrency:" // 并发数
 
 	// 实时统计前缀
-	KeyRealtimeDailyCost = "maas:realtime:daily_cost:"   // per key 今日消费
+	KeyRealtimeDailyCost  = "maas:realtime:daily_cost:"  // per key 今日消费
 	KeyRealtimeDailyCount = "maas:realtime:daily_count:" // per key 今日调用
-	KeyRealtimeDailyUsed = "maas:realtime:daily_used:"  // per key 今日 Token
+	KeyRealtimeDailyUsed  = "maas:realtime:daily_used:"  // per key 今日 Token
 
 	// 渠道健康
 	KeyChannelHealth = "maas:channel:health:" // channel_id → last_check_result

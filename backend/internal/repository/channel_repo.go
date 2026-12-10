@@ -77,6 +77,23 @@ func (r *ChannelRepo) CreateModel(cm *model.ChannelModel) error {
 	return r.db.Create(cm).Error
 }
 
+// GetPriceByModel 查询模型价格（优先取已启用渠道下的配置）
+func (r *ChannelRepo) GetPriceByModel(modelName string) (inputPrice, outputPrice float64, found bool) {
+	var cm model.ChannelModel
+	err := r.db.
+		Table("channel_models").
+		Joins("JOIN channels ON channels.id = channel_models.channel_id AND channels.deleted_at IS NULL").
+		Where("channel_models.model_name = ? AND channel_models.enabled = ? AND channels.status IN ?",
+			modelName, true, []int{1, 2}).
+		Select("channel_models.id, channel_models.input_price, channel_models.output_price").
+		Limit(1).
+		Scan(&cm).Error
+	if err != nil || cm.ID == 0 {
+		return 0, 0, false
+	}
+	return cm.InputPrice, cm.OutputPrice, true
+}
+
 func (r *ChannelRepo) UpdateModel(cm *model.ChannelModel) error {
 	return r.db.Save(cm).Error
 }

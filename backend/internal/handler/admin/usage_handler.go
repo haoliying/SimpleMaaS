@@ -26,6 +26,7 @@ func (h *UsageHandler) ListLogs(c *gin.Context) {
 	apiKeyID, _ := strconv.ParseUint(c.Query("api_key_id"), 10, 64)
 	channelID, _ := strconv.ParseUint(c.Query("channel_id"), 10, 64)
 	modelName := c.Query("model_name")
+	status, _ := strconv.Atoi(c.DefaultQuery("status", "0"))
 	startTimeStr := c.Query("start_time")
 	endTimeStr := c.Query("end_time")
 
@@ -50,7 +51,7 @@ func (h *UsageHandler) ListLogs(c *gin.Context) {
 	}
 
 	logs, total, err := h.usageRepo.ListLogs(
-		uint(userID), uint(apiKeyID), uint(channelID), modelName,
+		uint(userID), uint(apiKeyID), uint(channelID), modelName, status,
 		startTime, endTime, page, pageSize,
 	)
 	if err != nil {
@@ -180,9 +181,9 @@ func (h *UsageHandler) QuickOverview(c *gin.Context) {
 	modelStats, _ := h.usageRepo.GetModelStats(endDate.AddDate(0, 0, -6), endDate, userID)
 
 	response.OK(c, gin.H{
-		"today":       today,
+		"today":        today,
 		"last_7_days":  last7Days,
-		"models":      modelStats,
+		"models":       modelStats,
 		"generated_at": time.Now().Format(time.RFC3339),
 	})
 }

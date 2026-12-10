@@ -19,7 +19,7 @@ func (r *UsageRepo) CreateLog(log *model.UsageLog) error {
 	return r.db.Create(log).Error
 }
 
-func (r *UsageRepo) ListLogs(userID, apiKeyID, channelID uint, modelName string, startTime, endTime *time.Time, page, pageSize int) ([]model.UsageLog, int64, error) {
+func (r *UsageRepo) ListLogs(userID, apiKeyID, channelID uint, modelName string, status int, startTime, endTime *time.Time, page, pageSize int) ([]model.UsageLog, int64, error) {
 	var logs []model.UsageLog
 	var total int64
 
@@ -35,6 +35,12 @@ func (r *UsageRepo) ListLogs(userID, apiKeyID, channelID uint, modelName string,
 	}
 	if modelName != "" {
 		q = q.Where("model_name = ?", modelName)
+	}
+	// status: 0=全部，-1=失败，其他=精确匹配
+	if status == -1 {
+		q = q.Where("status <> ?", 200)
+	} else if status > 0 {
+		q = q.Where("status = ?", status)
 	}
 	if startTime != nil {
 		q = q.Where("created_at >= ?", *startTime)
@@ -120,10 +126,10 @@ func (r *UsageRepo) GetModelStats(startDate, endDate time.Time, userID uint) ([]
 
 // GetChannelStats 按渠道统计
 type ChannelStats struct {
-	ChannelID   uint    `json:"channel_id"`
-	ChannelName string  `json:"channel_name"`
-	RequestCount int    `json:"request_count"`
-	TotalTokens  int    `json:"total_tokens"`
+	ChannelID    uint    `json:"channel_id"`
+	ChannelName  string  `json:"channel_name"`
+	RequestCount int     `json:"request_count"`
+	TotalTokens  int     `json:"total_tokens"`
 	Cost         float64 `json:"cost"`
 	SuccessRate  float64 `json:"success_rate"`
 }

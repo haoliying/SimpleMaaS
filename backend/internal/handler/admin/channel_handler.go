@@ -2,6 +2,7 @@ package admin
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/maas-platform/backend/internal/model"
@@ -18,12 +19,26 @@ func NewChannelHandler(repo *repository.ChannelRepo) *ChannelHandler {
 	return &ChannelHandler{channelRepo: repo}
 }
 
+// maskKey 掩码显示上游密钥，避免明文下发到前端
+func maskKey(key string) string {
+	if len(key) <= 8 {
+		if key == "" {
+			return ""
+		}
+		return "****"
+	}
+	return key[:6] + "****" + key[len(key)-4:]
+}
+
 // List 渠道列表
 func (h *ChannelHandler) List(c *gin.Context) {
 	channels, err := h.channelRepo.List()
 	if err != nil {
 		response.InternalError(c, err.Error())
 		return
+	}
+	for i := range channels {
+		channels[i].APIKey = maskKey(channels[i].APIKey)
 	}
 	response.OK(c, channels)
 }
@@ -62,11 +77,16 @@ func (h *ChannelHandler) Update(c *gin.Context) {
 	// 不允许修改 ID 和 CreateAt
 	update.ID = ch.ID
 	update.CreatedAt = ch.CreatedAt
+	// 前端回传的是掩码时，保留原密钥
+	if update.APIKey == "" || strings.Contains(update.APIKey, "****") {
+		update.APIKey = ch.APIKey
+	}
 
 	if err := h.channelRepo.Update(&update); err != nil {
 		response.InternalError(c, "更新失败")
 		return
 	}
+	update.APIKey = maskKey(update.APIKey)
 	response.OK(c, update)
 }
 
@@ -108,6 +128,7 @@ func (h *ChannelHandler) Get(c *gin.Context) {
 		response.NotFound(c, "渠道不存在")
 		return
 	}
+	ch.APIKey = maskKey(ch.APIKey)
 	response.OK(c, ch)
 }
 

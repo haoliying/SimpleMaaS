@@ -13,13 +13,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/maas-platform/backend/internal/config"
-	apiHandler "github.com/maas-platform/backend/internal/handler/api"
 	adminHandler "github.com/maas-platform/backend/internal/handler/admin"
+	apiHandler "github.com/maas-platform/backend/internal/handler/api"
 	"github.com/maas-platform/backend/internal/middleware"
 	"github.com/maas-platform/backend/internal/model"
 	"github.com/maas-platform/backend/internal/repository"
 	"github.com/maas-platform/backend/internal/service/billing"
 	"github.com/maas-platform/backend/internal/service/channel"
+	"github.com/maas-platform/backend/internal/service/statistics"
 	"github.com/maas-platform/backend/pkg/response"
 )
 
@@ -49,8 +50,8 @@ func main() {
 	// 4) 初始化 Redis
 	redisClient, err := model.InitRedis(&cfg.Redis)
 	if err != nil {
-		log.Printf("[startup] redis init failed: %v, continuing without redis features")
-		redisClient = nil // 降级
+		log.Printf("[startup] redis init failed: %v, continuing without redis features", err)
+		redisClient = nil // 降级：限流/实时计数不可用，其余功能正常
 	}
 
 	// 5) 初始化 Repository
@@ -58,6 +59,11 @@ func main() {
 	channelRepo := repository.NewChannelRepo(db)
 	keyRepo := repository.NewApiKeyRepo(db)
 	usageRepo := repository.NewUsageRepo(db)
+
+	// 每日统计聚合任务（每 5 分钟把明细汇总到 usage_stats_daily）
+	aggCtx, aggCancel := context.WithCancel(context.Background())
+	defer aggCancel()
+	go statistics.NewAggregator(db).Run(aggCtx, 5*time.Minute)
 
 	// 6) 初始化默认管理员
 	defaultAdminUser := envOrDefault("DEFAULT_ADMIN_USER", "admin")
@@ -109,9 +115,9 @@ func main() {
 			"version": "v1.0.0",
 			"docs":    "/docs  (开发中)",
 			"endpoints": gin.H{
-				"api_v1":     "/v1/chat/completions",
-				"admin":      "/admin/api/*",
-				"health":     "/health",
+				"api_v1": "/v1/chat/completions",
+				"admin":  "/admin/api/*",
+				"health": "/health",
 			},
 		})
 	})
@@ -120,15 +126,13 @@ func main() {
 	// 对外 API —— /v1/* （OpenAI 兼容接口）
 	// =====================================================================
 	v1 := r.Group("/v1")
-	// API Key 鉴权（使用 Redis + DB 双查）
-	if redisClient != nil {
-		v1.Use(middleware.ApiKeyAuth(redisClient, keyRepo, userRepo))
-		v1.Use(middleware.QuotaCheck())
-	}
+	v1.Use(middleware.ApiKeyAuth(redisClient, keyRepo, userRepo))
+	v1.Use(middleware.QuotaCheck(redisClient))
+	v1.Use(middleware.KeyRateLimit(redisClient))
 
 	{
 		v1.POST("/chat/completions", proxyHandler.ChatCompletions)
-		v1.POST("/completions", proxyHandler.ChatCompletions) // 兼容别名
+		v1.POST("/completions", proxyHandler.Completions) // 兼容旧版补全接口
 		v1.POST("/embeddings", proxyHandler.Embeddings)
 		v1.GET("/models", proxyHandler.ListModels)
 		v1.GET("/models/:model", proxyHandler.RetrieveModel)

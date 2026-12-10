@@ -67,6 +67,14 @@
           <el-input-number v-model="form.daily_limit" :min="0" :step="10" />
           <span class="hint">0 = 无限制</span>
         </el-form-item>
+        <el-form-item label="QPM 限流">
+          <el-input-number v-model="form.qpm" :min="0" :step="10" />
+          <span class="hint">每分钟请求数，0 = 不限制</span>
+        </el-form-item>
+        <el-form-item label="TPM 限流">
+          <el-input-number v-model="form.tpm" :min="0" :step="1000" />
+          <span class="hint">每分钟 Token 数，0 = 不限制</span>
+        </el-form-item>
         <el-form-item label="有效期(天)">
           <el-input-number v-model="form.expired_days" :min="0" :max="3650" />
           <span class="hint">0 = 永不过期</span>
@@ -91,7 +99,7 @@
       </el-alert>
       <div class="new-key-box">
         <code>{{ newKey }}</code>
-        <el-button :icon="Copy" @click="copyKey">复制</el-button>
+        <el-button :icon="DocumentCopy" @click="copyKey">复制</el-button>
       </div>
       <template #footer>
         <el-button type="primary" @click="newKeyVisible = false">我已保存</el-button>
@@ -102,7 +110,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
-import { Plus, Copy } from '@element-plus/icons-vue'
+import { Plus, DocumentCopy } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import dayjs from 'dayjs'
 import { apiKeyApi, type ApiKey } from '@/api'
@@ -123,7 +131,7 @@ function openDialog(row?: ApiKey) {
     Object.assign(form, row)
   } else {
     editing.value = null
-    Object.assign(form, { name: '', total_quota: 0, daily_limit: 0, expired_days: 0, ip_whitelist: '', models_filter: '' })
+    Object.assign(form, { name: '', total_quota: 0, daily_limit: 0, qpm: 0, tpm: 0, expired_days: 0, ip_whitelist: '', models_filter: '' })
   }
   dialogVisible.value = true
 }

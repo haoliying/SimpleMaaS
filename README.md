@@ -6,11 +6,11 @@
 
 - **统一接口**：`/v1/chat/completions`、`/v1/embeddings`、`/v1/models`，支持 SSE 流式输出与 Function Calling 透传
 - **多模型聚合**：OpenAI、Azure OpenAI、Anthropic Claude、Google Gemini、通义千问、DeepSeek、Kimi、豆包、文心一言、智谱 GLM、Groq、Mistral 及任意 OpenAI 兼容服务
-- **格式转换**：Claude / Gemini ↔ OpenAI 请求与响应双向转换（含流式）
+- **格式转换**：Claude Messages ↔ OpenAI 请求/响应/流式双向转换；Gemini、文心、通义等优先走官方 OpenAI 兼容端点
 - **路由与容错**：按模型加权轮询选择渠道，失败自动切换（最多 3 次重试）
-- **计费配额**：按 Token 精确计费（输入/输出分别计价），Key 总额度、日限额、用户配额三道闸
-- **限流**：基于 Redis 的 QPM / TPM / 并发数控制
-- **统计看板**：今日汇总、用量趋势、模型/渠道分布、调用日志多维检索
+- **计费配额**：按 Token 精确计费（输入/输出分别计价），Key 总额度、日限额、用户配额三道闸；上游未返回 usage 时自动估算兜底
+- **限流**：按 Key 配置 QPM / TPM，基于 Redis 原子计数，Redis 不可用时自动降级
+- **统计看板**：今日汇总、用量趋势、模型/渠道分布、调用日志多维检索；每日聚合任务写入 `usage_stats_daily`
 - **一键部署**：Docker Compose（PostgreSQL + Redis + 后端 + Nginx 前端）
 
 ## 技术栈

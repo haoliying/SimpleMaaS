@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/maas-platform/backend/internal/model"
@@ -39,53 +40,25 @@ func NewBillingService(
 
 // CalculateCost 根据模型价格和 Token 用量计算费用
 func (b *BillingService) CalculateCost(modelName string, promptTokens, completionTokens int) float64 {
-	// 从数据库查该模型的价格配置
-	// MVP: 查第一个可用的渠道-模型绑定
-	models, err := b.channelRepo.ListModels()
-	if err != nil {
-		return 0
-	}
-
-	for _, m := range models {
-		if m.ModelName == modelName {
-			inputCost := float64(promptTokens) * m.InputPrice / 1000.0
-			outputCost := float64(completionTokens) * m.OutputPrice / 1000.0
-			return inputCost + outputCost
+	inputPrice, outputPrice, found := b.channelRepo.GetPriceByModel(modelName)
+	if !found {
+		// 渠道未配置价格时的兜底单价（元/千 tokens）
+		inputPrice, outputPrice = 0.002, 0.01
+		if isExpensiveModel(modelName) {
+			inputPrice, outputPrice = 0.05, 0.15
 		}
 	}
 
-	// 默认价格（渠道没配置时）
-	// 按 元/千 tokens 估算
-	defaultInputPrice := 0.002
-	defaultOutputPrice := 0.01
-	if isExpensiveModel(modelName) {
-		defaultInputPrice = 0.05
-		defaultOutputPrice = 0.15
-	}
-
-	inputCost := float64(promptTokens) * defaultInputPrice / 1000.0
-	outputCost := float64(completionTokens) * defaultOutputPrice / 1000.0
+	inputCost := float64(promptTokens) * inputPrice / 1000.0
+	outputCost := float64(completionTokens) * outputPrice / 1000.0
 	return inputCost + outputCost
 }
 
 // isExpensiveModel 简单判断是否是高价位模型
 func isExpensiveModel(name string) bool {
-	expensive := []string{"gpt-4", "claude-3-opus", "claude-3.5", "gemini-2.5-pro"}
+	expensive := []string{"gpt-4", "claude-3-opus", "claude-3.5", "gemini-2.5-pro", "o1", "o3"}
 	for _, e := range expensive {
-		if contains(name, e) {
-			return true
-		}
-	}
-	return false
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && searchSubstring(s, substr))
-}
-
-func searchSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
+		if strings.Contains(name, e) {
 			return true
 		}
 	}
@@ -104,7 +77,11 @@ func (b *BillingService) DeductAndLog(
 	errorMsg string,
 	totalTime int,
 ) (float64, error) {
-	cost := b.CalculateCost(modelName, promptTokens, completionTokens)
+	// 失败请求不计费
+	var cost float64
+	if status == 200 {
+		cost = b.CalculateCost(modelName, promptTokens, completionTokens)
+	}
 
 	now := time.Now()
 
@@ -141,37 +118,37 @@ func (b *BillingService) DeductAndLog(
 		log.Printf("[billing] failed to deduct key quota: %v", err)
 	}
 
-	// 4) 更新 Redis 实时计数（日消费）
-	ctx := context.Background()
-	dateStr := now.Format("2006-01-02")
+	// 4) 更新 Redis 实时计数（日消费）；Redis 不可用时跳过
+	if b.redis != nil {
+		ctx := context.Background()
+		dateStr := now.Format("2006-01-02")
 
-	// Key 今日消费 (用 IncrByFloat 存浮点数)
-	keyDailyCost := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyCost, apiKeyID, dateStr)
-	b.redis.IncrByFloat(ctx, keyDailyCost, cost)
-	b.redis.Expire(ctx, keyDailyCost, 48*time.Hour)
+		keyDailyCost := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyCost, apiKeyID, dateStr)
+		b.redis.IncrByFloat(ctx, keyDailyCost, cost)
+		b.redis.Expire(ctx, keyDailyCost, 48*time.Hour)
 
-	// Key 今日调用次数
-	keyDailyCount := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyCount, apiKeyID, dateStr)
-	b.redis.Incr(ctx, keyDailyCount)
-	b.redis.Expire(ctx, keyDailyCount, 48*time.Hour)
+		keyDailyCount := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyCount, apiKeyID, dateStr)
+		b.redis.Incr(ctx, keyDailyCount)
+		b.redis.Expire(ctx, keyDailyCount, 48*time.Hour)
 
-	// Key 今日 Token 用量
-	keyDailyUsed := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyUsed, apiKeyID, dateStr)
-	b.redis.IncrBy(ctx, keyDailyUsed, int64(promptTokens+completionTokens))
-	b.redis.Expire(ctx, keyDailyUsed, 48*time.Hour)
+		keyDailyUsed := fmt.Sprintf("%s%d:%s", model.KeyRealtimeDailyUsed, apiKeyID, dateStr)
+		b.redis.IncrBy(ctx, keyDailyUsed, int64(promptTokens+completionTokens))
+		b.redis.Expire(ctx, keyDailyUsed, 48*time.Hour)
 
-	// 5) 用户配额更新（异步，MVP 直接更新）
+		if userID > 0 {
+			userDailyCost := fmt.Sprintf("%s%d:%s", model.KeyUserDailyCost, userID, dateStr)
+			b.redis.IncrByFloat(ctx, userDailyCost, cost)
+			b.redis.Expire(ctx, userDailyCost, 48*time.Hour)
+		}
+	}
+
+	// 5) 用户配额更新
 	if userID > 0 {
 		user, err := b.userRepo.GetByID(userID)
 		if err == nil {
 			user.UsedQuota += cost
 			b.userRepo.Update(user)
 		}
-
-		// 用户日消费统计
-		userDailyCost := fmt.Sprintf("%s%d:%s", model.KeyUserDailyCost, userID, dateStr)
-		b.redis.IncrByFloat(ctx, userDailyCost, cost)
-		b.redis.Expire(ctx, userDailyCost, 48*time.Hour)
 	}
 
 	return cost, nil

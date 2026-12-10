@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +18,11 @@ import (
 	"github.com/maas-platform/backend/internal/repository"
 	"github.com/maas-platform/backend/internal/service/billing"
 	"github.com/maas-platform/backend/internal/service/channel"
+)
+
+const (
+	maxRetries      = 3
+	upstreamTimeout = 300 * time.Second
 )
 
 // ProxyHandler API 代理处理器
@@ -38,350 +43,404 @@ func NewProxyHandler(
 		billing:     bill,
 		router:      router,
 		httpClient: &http.Client{
-			Timeout: 300 * time.Second, // SSE 流式可能持续很久
+			Timeout: upstreamTimeout,
 		},
 	}
 }
 
+// proxyError 上游错误：retryable 决定是否切换渠道重试
+type proxyError struct {
+	status    int
+	message   string
+	body      []byte
+	retryable bool
+}
+
+func (e *proxyError) Error() string { return e.message }
+
+// requestMeta 从请求体中解析出的路由所需字段
+type requestMeta struct {
+	Model  string `json:"model"`
+	Stream bool   `json:"stream"`
+}
+
 // ============================================================================
-// Chat Completions —— 核心接口
+// 对外接口
 // ============================================================================
 
 func (h *ProxyHandler) ChatCompletions(c *gin.Context) {
+	h.forward(c, "/v1/chat/completions", true)
+}
+
+// Completions 兼容旧版 /v1/completions
+func (h *ProxyHandler) Completions(c *gin.Context) {
+	h.forward(c, "/v1/completions", false)
+}
+
+func (h *ProxyHandler) Embeddings(c *gin.Context) {
+	h.forward(c, "/v1/embeddings", false)
+}
+
+// forward 通用代理流程：解析 → 鉴权校验 → 选渠道 → 代理（含重试）
+func (h *ProxyHandler) forward(c *gin.Context, path string, checkModelWhitelist bool) {
 	startTime := time.Now()
 
-	// 1) 解析请求
-	var req ChatCompletionsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "请求体解析失败: " + err.Error(), "type": "invalid_request_error"},
-		})
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		writeOpenAIError(c, http.StatusBadRequest, "读取请求体失败")
 		return
 	}
 
-	// 2) 获取鉴权信息
+	var meta requestMeta
+	if err := json.Unmarshal(body, &meta); err != nil || meta.Model == "" {
+		writeOpenAIError(c, http.StatusBadRequest, "请求体必须包含 model 字段")
+		return
+	}
+
 	akc := middleware.GetApiKeyContext(c)
 	if akc == nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"message": "未鉴权"}})
+		writeOpenAIError(c, http.StatusUnauthorized, "未鉴权")
 		return
 	}
 
-	// 3) 模型白名单检查
-	if akc.ApiKey.ModelsFilter != "" {
-		var allowed []string
-		json.Unmarshal([]byte(akc.ApiKey.ModelsFilter), &allowed)
-		if len(allowed) > 0 {
-			found := false
-			for _, m := range allowed {
-				if m == req.Model {
-					found = true
-					break
-				}
-			}
-			if !found {
-				c.JSON(http.StatusForbidden, gin.H{
-					"error": gin.H{"message": fmt.Sprintf("该 API Key 不允许使用模型 %s", req.Model), "type": "invalid_request_error"},
-				})
-				return
-			}
-		}
+	if checkModelWhitelist && !modelAllowed(akc.ApiKey.ModelsFilter, meta.Model) {
+		writeOpenAIError(c, http.StatusForbidden, fmt.Sprintf("该 API Key 不允许使用模型 %s", meta.Model))
+		return
 	}
 
-	// 4) 路由选择渠道（带自动重试）
-	maxRetries := 3
-	var lastErr error
-	var pickedChannel *model.Channel
 	var excludeIDs []uint
+	var lastErr error
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
-		var err error
-		pickedChannel, err = h.router.PickChannel(req.Model, excludeIDs...)
+		ch, err := h.router.PickChannel(meta.Model, excludeIDs...)
 		if err != nil {
 			lastErr = err
 			break
 		}
 
-		// 5) 执行代理
-		err = h.doProxy(c, pickedChannel, &req, startTime)
+		err = h.proxyOnce(c, ch, path, body, meta, startTime, akc)
 		if err == nil {
-			return // 成功
+			return
+		}
+
+		var pe *proxyError
+		if errors.As(err, &pe) && !pe.retryable {
+			// 客户端错误（如 400 参数不合法），直接回传上游响应，不再重试
+			h.logFailure(akc, ch, meta.Model, startTime, pe.status, pe.message)
+			if len(pe.body) > 0 {
+				c.Data(pe.status, "application/json", pe.body)
+			} else {
+				writeOpenAIError(c, pe.status, pe.message)
+			}
+			return
 		}
 
 		lastErr = err
-		log.Printf("[proxy] request to channel %d (%s) failed: %v, retrying...",
-			pickedChannel.ID, pickedChannel.Name, err)
-
-		// 排除失败渠道，重试
-		excludeIDs = append(excludeIDs, pickedChannel.ID)
+		excludeIDs = append(excludeIDs, ch.ID)
+		log.Printf("[proxy] channel %d (%s) failed: %v, retry=%d", ch.ID, ch.Name, err, attempt+1)
 	}
 
-	// 所有渠道都失败
-	log.Printf("[proxy] all channels failed for model %s: %v", req.Model, lastErr)
-	c.JSON(http.StatusBadGateway, gin.H{
+	msg := "所有可用渠道均请求失败，请稍后重试或联系管理员"
+	if lastErr != nil {
+		msg = fmt.Sprintf("上游请求失败: %v", lastErr)
+	}
+	log.Printf("[proxy] all channels failed for model %s: %v", meta.Model, lastErr)
+	h.logFailure(akc, nil, meta.Model, startTime, http.StatusBadGateway, msg)
+	writeOpenAIError(c, http.StatusBadGateway, msg)
+}
+
+// proxyOnce 向单个渠道发起一次代理
+func (h *ProxyHandler) proxyOnce(
+	c *gin.Context, ch *model.Channel, path string,
+	body []byte, meta requestMeta, startTime time.Time, akc *middleware.ApiKeyContext,
+) error {
+	adapter := channel.NewAdapter(ch.Type)
+	if !adapter.IsImplemented() {
+		return &proxyError{status: http.StatusBadRequest, message: fmt.Sprintf("渠道类型 %s 暂未实现", ch.Type), retryable: true}
+	}
+	if !adapter.SupportsPath(path) {
+		return &proxyError{status: http.StatusBadRequest, message: fmt.Sprintf("渠道类型 %s 不支持该接口", ch.Type), retryable: true}
+	}
+
+	upstreamBody, err := adapter.ConvertRequest(ch, path, body)
+	if err != nil {
+		return &proxyError{status: http.StatusBadRequest, message: "请求格式转换失败: " + err.Error(), retryable: false}
+	}
+	targetURL, err := adapter.BuildURL(ch, path)
+	if err != nil {
+		return &proxyError{status: http.StatusBadRequest, message: err.Error(), retryable: true}
+	}
+
+	headers := adapter.BuildHeaders(ch)
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(string(upstreamBody)))
+	if err != nil {
+		return err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求上游失败: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		errBody, _ := io.ReadAll(resp.Body)
+		msg := strings.TrimSpace(string(errBody))
+		if pe := errorFromBody(errBody); pe != "" {
+			msg = pe
+		}
+		return &proxyError{
+			status:    resp.StatusCode,
+			message:   msg,
+			body:      errBody,
+			retryable: resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500,
+		}
+	}
+
+	if meta.Stream {
+		return h.relayStream(c, resp, adapter, meta.Model, body, ch, startTime, akc)
+	}
+	return h.relayNormal(c, resp, adapter, path, meta.Model, body, ch, startTime, akc)
+}
+
+// relayNormal 非流式响应
+func (h *ProxyHandler) relayNormal(
+	c *gin.Context, resp *http.Response, adapter channel.Adapter,
+	path, modelName string, reqBody []byte, ch *model.Channel,
+	startTime time.Time, akc *middleware.ApiKeyContext,
+) error {
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("读取上游响应失败: %w", err)
+	}
+
+	converted, err := adapter.ConvertResponse(path, respBody)
+	if err != nil {
+		return &proxyError{status: http.StatusBadGateway, message: "响应格式转换失败: " + err.Error(), retryable: true}
+	}
+
+	usage := channel.ParseOpenAIUsage(converted)
+	if usage.IsZero() {
+		usage = channel.TokenUsage{
+			PromptTokens:     channel.EstimatePromptTokens(reqBody),
+			CompletionTokens: channel.EstimateCompletionTokensFromResponse(converted),
+		}
+		usage.Normalize()
+	}
+
+	totalTime := int(time.Since(startTime).Milliseconds())
+	h.logUsage(akc, ch, modelName, usage, http.StatusOK, "", totalTime)
+
+	c.Data(http.StatusOK, "application/json", converted)
+	return nil
+}
+
+// relayStream 流式（SSE）响应
+func (h *ProxyHandler) relayStream(
+	c *gin.Context, resp *http.Response, adapter channel.Adapter,
+	modelName string, reqBody []byte, ch *model.Channel,
+	startTime time.Time, akc *middleware.ApiKeyContext,
+) error {
+	defer resp.Body.Close()
+
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Connection", "keep-alive")
+	c.Writer.Header().Set("X-Accel-Buffering", "no")
+	c.Writer.WriteHeader(http.StatusOK)
+
+	converter := adapter.NewStreamConverter(modelName)
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+
+	var block strings.Builder
+	flushBlock := func() bool {
+		raw := strings.TrimRight(block.String(), "\n")
+		block.Reset()
+		if strings.TrimSpace(raw) == "" {
+			return true
+		}
+		for _, out := range converter.ConvertEvent([]byte(raw)) {
+			if !writeSSE(c, out) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if !flushBlock() {
+					return nil
+				}
+			} else {
+				block.WriteString(trimmed)
+				block.WriteString("\n")
+			}
+		}
+		if err != nil {
+			// 上游结束或客户端断开：先处理残留块
+			flushBlock()
+			break
+		}
+	}
+
+	for _, out := range converter.Finish() {
+		if !writeSSE(c, out) {
+			break
+		}
+	}
+
+	usage := converter.Usage()
+	if usage.IsZero() {
+		usage = channel.TokenUsage{
+			PromptTokens:     channel.EstimatePromptTokens(reqBody),
+			CompletionTokens: channel.EstimateTextTokens(converter.Text()),
+		}
+		usage.Normalize()
+	}
+
+	totalTime := int(time.Since(startTime).Milliseconds())
+	h.logUsage(akc, ch, modelName, usage, http.StatusOK, "", totalTime)
+	return nil
+}
+
+// ============================================================================
+// 辅助函数
+// ============================================================================
+
+func writeSSE(c *gin.Context, payload []byte) bool {
+	if _, err := fmt.Fprintf(c.Writer, "%s\n\n", payload); err != nil {
+		return false
+	}
+	c.Writer.Flush()
+	return true
+}
+
+func modelAllowed(filter string, modelName string) bool {
+	if strings.TrimSpace(filter) == "" {
+		return true
+	}
+	var allowed []string
+	if err := json.Unmarshal([]byte(filter), &allowed); err != nil {
+		return true // 配置非法时不阻断，交由管理员修正
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, m := range allowed {
+		if m == modelName {
+			return true
+		}
+	}
+	return false
+}
+
+// logUsage 记录成功的调用并扣费（异步）
+func (h *ProxyHandler) logUsage(
+	akc *middleware.ApiKeyContext, ch *model.Channel, modelName string,
+	usage channel.TokenUsage, status int, errMsg string, totalTime int,
+) {
+	keyID, userID, channelID, channelName := uint(0), uint(0), uint(0), ""
+	if akc != nil && akc.ApiKey != nil {
+		keyID = akc.ApiKey.ID
+	}
+	if akc != nil && akc.User != nil {
+		userID = akc.User.ID
+	}
+	if ch != nil {
+		channelID = ch.ID
+		channelName = ch.Name
+	}
+
+	go h.billing.DeductAndLog(
+		keyID, userID, channelID, channelName, modelName,
+		usage.PromptTokens, usage.CompletionTokens,
+		status, errMsg, totalTime,
+	)
+}
+
+// logFailure 记录失败调用（不扣费）
+func (h *ProxyHandler) logFailure(
+	akc *middleware.ApiKeyContext, ch *model.Channel, modelName string,
+	startTime time.Time, status int, errMsg string,
+) {
+	if len(errMsg) > 500 {
+		errMsg = errMsg[:500]
+	}
+	h.logUsage(akc, ch, modelName, channel.TokenUsage{}, status, errMsg, int(time.Since(startTime).Milliseconds()))
+}
+
+func errorFromBody(body []byte) string {
+	var payload struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	if payload.Error.Message != "" {
+		return payload.Error.Message
+	}
+	return payload.Message
+}
+
+func writeOpenAIError(c *gin.Context, status int, message string) {
+	c.JSON(status, gin.H{
 		"error": gin.H{
-			"message": "所有可用渠道均请求失败，请稍后重试或联系管理员",
-			"type":    "server_error",
-			"code":    "all_channels_failed",
+			"message": message,
+			"type":    "invalid_request_error",
+			"param":   nil,
+			"code":    nil,
 		},
 	})
 }
 
-// doProxy 实际执行代理请求（支持流式和非流式）
-func (h *ProxyHandler) doProxy(c *gin.Context, ch *model.Channel, req *ChatCompletionsRequest, startTime time.Time) error {
-	adapter := channel.NewAdapter(ch.Type)
-	akc := middleware.GetApiKeyContext(c)
-
-	// 1) 构造请求体
-	reqBody, _ := json.Marshal(req)
-	convertedBody, err := adapter.ConvertRequestBody(ch, reqBody)
-	if err != nil {
-		return fmt.Errorf("convert request body: %w", err)
-	}
-
-	// 2) 构造 URL 和 Headers
-	targetURL := adapter.BuildURL(ch, "/v1/chat/completions")
-	headers := adapter.BuildHeaders(ch, &channel.Request{
-		Path:   "/v1/chat/completions",
-		Stream: req.Stream,
-	})
-	headers["Content-Type"] = "application/json"
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 300*time.Second)
-	defer cancel()
-
-	if req.Stream {
-		return h.handleStream(c, ctx, ch, adapter, targetURL, headers, convertedBody, startTime, akc)
-	}
-	return h.handleNormal(c, ctx, ch, adapter, targetURL, headers, convertedBody, startTime, akc, req.Model)
-}
-
-// handleNormal 非流式处理
-func (h *ProxyHandler) handleNormal(
-	c *gin.Context, ctx context.Context,
-	ch *model.Channel, adapter channel.Adapter,
-	targetURL string, headers map[string]string, body []byte,
-	startTime time.Time, akc *middleware.ApiKeyContext, modelName string,
-) error {
-	statusCode, respBody, respHeaders, err := channel.ProxyRequest(ctx, h.httpClient, targetURL, "POST", headers, body)
-	if err != nil {
-		return err
-	}
-
-	// 透传响应头
-	for k, v := range respHeaders {
-		c.Writer.Header().Set(k, v)
-	}
-
-	// 解析 Token 用量
-	promptTokens := 0
-	completionTokens := 0
-	if statusCode == 200 {
-		usage, _ := adapter.ParseResponseTokens(respBody, false)
-		if usage != nil {
-			promptTokens = usage.PromptTokens
-			completionTokens = usage.CompletionTokens
-		}
-	}
-
-	totalTime := int(time.Since(startTime).Milliseconds())
-
-	// 计费 + 日志（异步不阻塞响应）
-	go func() {
-		h.billing.DeductAndLog(
-			akc.ApiKey.ID, akc.User.ID, ch.ID, ch.Name, modelName,
-			promptTokens, completionTokens,
-			statusCode, "", totalTime,
-		)
-	}()
-
-	c.Data(statusCode, "application/json", respBody)
-	return nil
-}
-
-// handleStream SSE 流式处理
-func (h *ProxyHandler) handleStream(
-	c *gin.Context, ctx context.Context,
-	ch *model.Channel, adapter channel.Adapter,
-	targetURL string, headers map[string]string, body []byte,
-	startTime time.Time, akc *middleware.ApiKeyContext,
-) error {
-	resp, err := channel.ProxyStream(ctx, h.httpClient, targetURL, "POST", headers, body)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		// 上游报错，读 body 直接返回
-		respBody, _ := io.ReadAll(resp.Body)
-		c.Data(resp.StatusCode, "application/json", respBody)
-		return fmt.Errorf("upstream error %d", resp.StatusCode)
-	}
-
-	// 设置 SSE 响应头
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no") // 禁用 Nginx 缓冲
-
-	c.Writer.WriteHeader(resp.StatusCode)
-
-	// 转发 SSE 流并累积内容用于解析 Token
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB 缓冲
-
-	var streamBuf strings.Builder
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-
-		// 累积
-		streamBuf.WriteString(line)
-		streamBuf.WriteString("\n\n")
-
-		// 透传给客户端
-		fmt.Fprintf(c.Writer, "%s\n\n", line)
-		c.Writer.Flush()
-
-		// 检查客户端断开
-		if c.Writer.Status() == 200 {
-			select {
-			case <-ctx.Done():
-				// 客户端断开
-				goto DONE
-			default:
-			}
-		}
-	}
-
-DONE:
-	// 扫描累积的流，找 Token 用量
-	promptTokens := 0
-	completionTokens := 0
-	usage, _ := adapter.ParseResponseTokens([]byte(streamBuf.String()), true)
-	if usage != nil {
-		promptTokens = usage.PromptTokens
-		completionTokens = usage.CompletionTokens
-	}
-
-	totalTime := int(time.Since(startTime).Milliseconds())
-
-	// 计费 + 日志
-	go func() {
-		h.billing.DeductAndLog(
-			akc.ApiKey.ID, akc.User.ID, ch.ID, ch.Name,
-			extractModelNameFromStream(streamBuf.String()),
-			promptTokens, completionTokens,
-			200, "", totalTime,
-		)
-	}()
-
-	return nil
-}
-
-func extractModelNameFromStream(s string) string {
-	// MVP: 从第一个 data: { "model": "..." } 提取
-	idx := strings.Index(s, `"model":"`)
-	if idx == -1 {
-		idx = strings.Index(s, `"model": "`)
-	}
-	if idx == -1 {
-		return "unknown"
-	}
-	start := strings.Index(s[idx:], ":") + 1 + idx
-	end := strings.IndexAny(s[start:], `",`)
-	if end == -1 {
-		return "unknown"
-	}
-	name := strings.TrimSpace(s[start : start+end])
-	name = strings.Trim(name, `"`)
-	return name
-}
-
 // ============================================================================
-// 其他接口（MVP 简化版）
+// 模型列表
 // ============================================================================
-
-func (h *ProxyHandler) Embeddings(c *gin.Context) {
-	// TODO: 完整实现 embeddings 代理
-	c.JSON(http.StatusNotImplemented, gin.H{
-		"error": gin.H{"message": "Embeddings 接口开发中", "type": "not_implemented"},
-	})
-}
 
 func (h *ProxyHandler) ListModels(c *gin.Context) {
-	// 列出所有绑定到启用渠道的模型
 	models, err := h.channelRepo.ListModels()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		writeOpenAIError(c, http.StatusInternalServerError, "获取模型列表失败")
 		return
 	}
 
-	// 去重
 	seen := map[string]bool{}
-	var result []map[string]interface{}
+	data := make([]gin.H, 0, len(models))
 	for _, m := range models {
-		if !seen[m.ModelName] {
-			seen[m.ModelName] = true
-			result = append(result, map[string]interface{}{
-				"id":        m.ModelName,
-				"object":    "model",
-				"type":      m.ModelType,
-				"owned_by":  "maas-platform",
-				"created":   0,
-				"max_tokens": 128000,
-			})
+		if seen[m.ModelName] {
+			continue
 		}
+		seen[m.ModelName] = true
+		data = append(data, gin.H{
+			"id":       m.ModelName,
+			"object":   "model",
+			"created":  0,
+			"owned_by": "simple-maas",
+		})
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   result,
-	})
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
 }
 
 func (h *ProxyHandler) RetrieveModel(c *gin.Context) {
-	modelName := c.Param("model")
 	c.JSON(http.StatusOK, gin.H{
-		"id":        modelName,
-		"object":    "model",
-		"type":      "chat",
-		"owned_by":  "maas-platform",
-		"created":   0,
-		"max_tokens": 128000,
+		"id":       c.Param("model"),
+		"object":   "model",
+		"created":  0,
+		"owned_by": "simple-maas",
 	})
 }
-
-// ============================================================================
-// 请求体结构
-// ============================================================================
-
-type ChatCompletionsRequest struct {
-	Model       string                   `json:"model" binding:"required"`
-	Messages    []ChatMessage            `json:"messages" binding:"required"`
-	Temperature *float64                 `json:"temperature,omitempty"`
-	MaxTokens   int                      `json:"max_tokens,omitempty"`
-	Stream      bool                     `json:"stream,omitempty"`
-	TopP        *float64                 `json:"top_p,omitempty"`
-	Stop        interface{}              `json:"stop,omitempty"`
-	PresencePenalty *float64             `json:"presence_penalty,omitempty"`
-	FrequencyPenalty *float64             `json:"frequency_penalty,omitempty"`
-	ResponseFormat *ResponseFormat          `json:"response_format,omitempty"`
-	Tools        []interface{}            `json:"tools,omitempty"`
-	ToolChoice   interface{}              `json:"tool_choice,omitempty"`
-}
-
-type ChatMessage struct {
-	Role    string      `json:"role"`
-	Content interface{} `json:"content"`
-}
-
-type ResponseFormat struct {
-	Type string `json:"type"`
-}
-
-// 编译时检查
-var _ = strconv.Itoa
