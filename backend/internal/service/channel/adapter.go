@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -259,20 +260,25 @@ func convertOpenAIToClaude(body []byte) ([]byte, error) {
 
 	var systemParts []string
 	var messages []map[string]interface{}
+	budget := &imageBudget{}
 
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "system", "developer":
 			systemParts = append(systemParts, rawContentToText(m.Content))
 		case "tool":
+			content, err := convertToolResultContent(m.Content, budget)
+			if err != nil {
+				return nil, err
+			}
 			block := map[string]interface{}{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolCallID,
-				"content":     rawContentToText(m.Content),
+				"content":     content,
 			}
 			messages = appendMergedMessage(messages, "user", []interface{}{block})
 		case "assistant":
-			blocks, err := convertOpenAIContent(m.Content)
+			blocks, err := convertOpenAIContent(m.Content, budget, false)
 			if err != nil {
 				return nil, err
 			}
@@ -293,7 +299,7 @@ func convertOpenAIToClaude(body []byte) ([]byte, error) {
 			}
 			messages = appendMergedMessage(messages, "assistant", blocks)
 		default: // user
-			blocks, err := convertOpenAIContent(m.Content)
+			blocks, err := convertOpenAIContent(m.Content, budget, true)
 			if err != nil {
 				return nil, err
 			}
@@ -364,25 +370,52 @@ func appendMergedMessage(messages []map[string]interface{}, role string, blocks 
 	return append(messages, map[string]interface{}{"role": role, "content": blocks})
 }
 
-func convertOpenAIContent(raw json.RawMessage) ([]interface{}, error) {
+// imageBudget 限制单次请求的图片数量（Anthropic 上限 100 张）
+type imageBudget struct {
+	count int
+}
+
+const (
+	maxClaudeImages    = 100
+	maxClaudeImageSize = 5 * 1024 * 1024 // 5MB，Anthropic 单图 base64 解码后上限
+)
+
+func (b *imageBudget) take() error {
+	if b.count >= maxClaudeImages {
+		return fmt.Errorf("单次请求最多支持 %d 张图片", maxClaudeImages)
+	}
+	b.count++
+	return nil
+}
+
+// claudeMediaTypes Anthropic 支持的图片格式
+var claudeMediaTypes = map[string]string{
+	"image/jpeg": "image/jpeg",
+	"image/jpg":  "image/jpeg",
+	"image/png":  "image/png",
+	"image/gif":  "image/gif",
+	"image/webp": "image/webp",
+}
+
+// convertOpenAIContent 把 OpenAI content（字符串或分块数组）转换为 Claude content blocks
+// allowImages=false 时（如 assistant 消息）遇到图片分块直接报错
+func convertOpenAIContent(raw json.RawMessage, budget *imageBudget, allowImages bool) ([]interface{}, error) {
 	if len(raw) == 0 {
 		return []interface{}{}, nil
 	}
 
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		if s == "" {
+		if strings.TrimSpace(s) == "" {
 			return []interface{}{}, nil
 		}
 		return []interface{}{map[string]interface{}{"type": "text", "text": s}}, nil
 	}
 
 	var parts []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL struct {
-			URL string `json:"url"`
-		} `json:"image_url"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil, fmt.Errorf("不支持的 content 格式")
@@ -392,37 +425,104 @@ func convertOpenAIContent(raw json.RawMessage) ([]interface{}, error) {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
+			// Claude 不接受空文本块
+			if strings.TrimSpace(p.Text) == "" {
+				continue
+			}
 			blocks = append(blocks, map[string]interface{}{"type": "text", "text": p.Text})
 		case "image_url":
-			block, err := convertImagePart(p.ImageURL.URL)
+			if !allowImages {
+				return nil, fmt.Errorf("Claude 不支持 assistant 消息中的图片分块")
+			}
+			url, err := parseImageURLPart(p.ImageURL)
+			if err != nil {
+				return nil, err
+			}
+			if err := budget.take(); err != nil {
+				return nil, err
+			}
+			block, err := convertImagePart(url)
 			if err != nil {
 				return nil, err
 			}
 			blocks = append(blocks, block)
+		default:
+			// 未知分块类型（如 input_audio）忽略，保证向前兼容
 		}
 	}
 	return blocks, nil
 }
 
+// parseImageURLPart 兼容 image_url 为对象 {"url":"..."} 或直接字符串两种写法
+func parseImageURLPart(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", fmt.Errorf("图片分块缺少 image_url")
+	}
+
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.URL != "" {
+		return obj.URL, nil
+	}
+
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil && s != "" {
+		return s, nil
+	}
+	return "", fmt.Errorf("图片分块缺少有效的 image_url.url")
+}
+
+// convertImagePart 把图片地址转换为 Anthropic image block：
+//   - data URL → base64 source（校验格式、解码有效性、大小）
+//   - http(s) URL → url source
 func convertImagePart(url string) (map[string]interface{}, error) {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return nil, fmt.Errorf("图片地址为空")
+	}
+
 	if strings.HasPrefix(url, "data:") {
-		// data:image/png;base64,xxxx
 		rest := strings.TrimPrefix(url, "data:")
 		semicolon := strings.Index(rest, ";")
 		comma := strings.Index(rest, ",")
 		if semicolon < 0 || comma < 0 || comma < semicolon {
 			return nil, fmt.Errorf("无法解析图片 data URL")
 		}
-		mediaType := rest[:semicolon]
-		data := rest[comma+1:]
+
+		mediaType := strings.ToLower(strings.TrimSpace(rest[:semicolon]))
+		normalized, ok := claudeMediaTypes[mediaType]
+		if !ok {
+			return nil, fmt.Errorf("Claude 不支持的图片格式 %q，仅支持 jpeg/png/gif/webp", mediaType)
+		}
+		if !strings.Contains(strings.ToLower(rest[semicolon:comma]), "base64") {
+			return nil, fmt.Errorf("图片 data URL 必须使用 base64 编码")
+		}
+
+		data := sanitizeBase64(rest[comma+1:])
+		if data == "" {
+			return nil, fmt.Errorf("图片 base64 内容为空")
+		}
+		decoded, err := decodeBase64(data)
+		if err != nil {
+			return nil, fmt.Errorf("图片 base64 解码失败: %w", err)
+		}
+		if len(decoded) > maxClaudeImageSize {
+			return nil, fmt.Errorf("单张图片超过 5MB 限制（当前 %.1fMB）", float64(len(decoded))/1024/1024)
+		}
+
 		return map[string]interface{}{
 			"type": "image",
 			"source": map[string]interface{}{
 				"type":       "base64",
-				"media_type": mediaType,
+				"media_type": normalized,
 				"data":       data,
 			},
 		}, nil
+	}
+
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		return nil, fmt.Errorf("图片地址必须是 http(s) URL 或 data URL")
 	}
 	return map[string]interface{}{
 		"type": "image",
@@ -431,6 +531,41 @@ func convertImagePart(url string) (map[string]interface{}, error) {
 			"url":  url,
 		},
 	}, nil
+}
+
+// sanitizeBase64 去掉 base64 中的空白字符（换行、空格等）
+func sanitizeBase64(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\n', '\r', '\t':
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// decodeBase64 兼容带/不带 padding 的 base64
+func decodeBase64(s string) ([]byte, error) {
+	if data, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return data, nil
+	}
+	return base64.RawStdEncoding.DecodeString(s)
+}
+
+// convertToolResultContent 转换 tool 消息内容：字符串直接透传，数组则转为 Claude blocks（支持图片）
+func convertToolResultContent(raw json.RawMessage, budget *imageBudget) (interface{}, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s, nil
+	}
+	blocks, err := convertOpenAIContent(raw, budget, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(blocks) == 0 {
+		return "", nil
+	}
+	return blocks, nil
 }
 
 func rawContentToText(raw json.RawMessage) string {

@@ -233,6 +233,145 @@ func TestOpenAIStreamConverter(t *testing.T) {
 	}
 }
 
+func TestConvertClaudeImageDataURL(t *testing.T) {
+	// image/jpg 应归一化为 image/jpeg，base64 中的换行/空格应被清理
+	body := []byte(`{"model":"claude","messages":[{"role":"user","content":[
+		{"type":"text","text":"describe"},
+		{"type":"image_url","image_url":{"url":"data:image/jpg;base64,aGVs\nbG8="}},
+		{"type":"text","text":"   "}
+	]}]}`)
+
+	out, err := convertOpenAIToClaude(body)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	var claude struct {
+		Messages []struct {
+			Content []struct {
+				Type   string `json:"type"`
+				Text   string `json:"text"`
+				Source struct {
+					Type      string `json:"type"`
+					MediaType string `json:"media_type"`
+					Data      string `json:"data"`
+				} `json:"source"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &claude); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	blocks := claude.Messages[0].Content
+	// 空文本块应被丢弃：text + image 共 2 块
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %d, want 2: %+v", len(blocks), blocks)
+	}
+	img := blocks[1]
+	if img.Type != "image" || img.Source.Type != "base64" {
+		t.Fatalf("bad image block: %+v", img)
+	}
+	if img.Source.MediaType != "image/jpeg" {
+		t.Fatalf("media_type = %s, want image/jpeg", img.Source.MediaType)
+	}
+	if strings.ContainsAny(img.Source.Data, " \n\r\t") {
+		t.Fatalf("base64 not sanitized: %q", img.Source.Data)
+	}
+}
+
+func TestConvertClaudeImageURL(t *testing.T) {
+	body := []byte(`{"model":"claude","messages":[{"role":"user","content":[
+		{"type":"image_url","image_url":"https://example.com/a.png"}
+	]}]}`)
+	out, err := convertOpenAIToClaude(body)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	var claude struct {
+		Messages []struct {
+			Content []struct {
+				Type   string `json:"type"`
+				Source struct {
+					Type string `json:"type"`
+					URL  string `json:"url"`
+				} `json:"source"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	json.Unmarshal(out, &claude)
+	src := claude.Messages[0].Content[0].Source
+	if src.Type != "url" || src.URL != "https://example.com/a.png" {
+		t.Fatalf("bad url source: %+v", src)
+	}
+}
+
+func TestConvertClaudeImageErrors(t *testing.T) {
+	cases := []string{
+		// 不支持的格式
+		`{"model":"claude","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/bmp;base64,AAAA"}}]}]}`,
+		// 非 http/data 地址
+		`{"model":"claude","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"ftp://x/a.png"}}]}]}`,
+		// 缺少 url
+		`{"model":"claude","messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}`,
+		// assistant 消息不允许图片
+		`{"model":"claude","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://x/a.png"}}]}]}`,
+	}
+	for _, body := range cases {
+		if _, err := convertOpenAIToClaude([]byte(body)); err == nil {
+			t.Fatalf("expected error for %s", body)
+		}
+	}
+}
+
+func TestToolResultWithImage(t *testing.T) {
+	body := []byte(`{"model":"claude","messages":[
+		{"role":"user","content":"take a screenshot"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"screenshot","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":[
+			{"type":"text","text":"result"},
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+		]}
+	]}`)
+
+	out, err := convertOpenAIToClaude(body)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	var claude struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type    string      `json:"type"`
+				Content interface{} `json:"content"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	json.Unmarshal(out, &claude)
+
+	if len(claude.Messages) != 3 {
+		t.Fatalf("messages = %d, want 3: %+v", len(claude.Messages), claude.Messages)
+	}
+	last := claude.Messages[2]
+	if last.Role != "user" || last.Content[0].Type != "tool_result" {
+		t.Fatalf("bad tool result message: %+v", last)
+	}
+	arr, ok := last.Content[0].Content.([]interface{})
+	if !ok || len(arr) != 2 {
+		t.Fatalf("tool_result content should be blocks with image: %+v", last.Content[0].Content)
+	}
+}
+
+func TestImageBudgetLimit(t *testing.T) {
+	b := &imageBudget{}
+	for i := 0; i < maxClaudeImages; i++ {
+		if err := b.take(); err != nil {
+			t.Fatalf("take #%d: %v", i, err)
+		}
+	}
+	if err := b.take(); err == nil {
+		t.Fatal("should exceed image budget")
+	}
+}
+
 func TestNewAdapterRouting(t *testing.T) {
 	cases := map[model.ChannelType]string{
 		model.ChannelTypeClaude:  "claude",
